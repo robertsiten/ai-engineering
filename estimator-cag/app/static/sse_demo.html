@@ -58,7 +58,7 @@
     <h2>Software Estimator</h2>
     <p class="subtitle">Server-Sent Events demo — POST /api/v1/estimate/stream</p>
 
-    <textarea id="transcription" rows="9" placeholder="Paste a meeting transcription here (at least 50 characters)..."></textarea>
+    <textarea id="transcription" rows="9" placeholder="Describe the project (20 to 2000 characters)..."></textarea>
     <br>
     <button id="submit" onclick="estimate()">Generate estimation</button>
     <span id="status"></span>
@@ -72,8 +72,8 @@
         const button = document.getElementById('submit');
         const status = document.getElementById('status');
 
-        if (text.trim().length < 50) {
-            status.textContent = 'Need at least 50 characters.';
+        if (text.length < 20 || text.length > 2000) {
+            status.textContent = 'Use 20 to 2000 characters.';
             return;
         }
 
@@ -88,7 +88,12 @@
             const response = await fetch('/api/v1/estimate/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ transcription: text }),
+                body: JSON.stringify({
+                    description: text,
+                    project_type: 'internal_tool',
+                    detail_level: 'medium',
+                    output_format: 'phases_table',
+                }),
             });
 
             if (!response.ok) {

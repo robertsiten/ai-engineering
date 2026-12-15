@@ -5,6 +5,13 @@ from fastapi.testclient import TestClient
 from app.dependencies import get_llm_wrapper
 from app.main import app
 
+REQUEST = {
+    "description": "x" * 60,
+    "project_type": "internal_tool",
+    "detail_level": "medium",
+    "output_format": "phases_table",
+}
+
 
 class _StubWrapper:
     """Minimal stand-in for LLMWrapper that yields canned chunks."""
@@ -18,15 +25,12 @@ class _StubWrapper:
         *,
         system_prompt: str,
         user_message: str,
-        model_override: str | None,
-        max_tokens: int,
+        **kwargs: object,
     ) -> Iterator[str]:
         self.calls.append(
             {
                 "system_prompt": system_prompt,
                 "user_message": user_message,
-                "model_override": model_override,
-                "max_tokens": max_tokens,
             }
         )
         for chunk in self._chunks:
@@ -41,7 +45,7 @@ def test_stream_endpoint_emits_token_and_done_events() -> None:
             with client.stream(
                 "POST",
                 "/api/v1/estimate/stream",
-                json={"transcription": "x" * 60},
+                json=REQUEST,
             ) as response:
                 assert response.status_code == 200
                 body = b"".join(response.iter_bytes()).decode()
@@ -51,7 +55,7 @@ def test_stream_endpoint_emits_token_and_done_events() -> None:
         assert "data: estimator." in body
         assert "event: done" in body
         assert len(stub.calls) == 1
-        assert stub.calls[0]["user_message"] == "x" * 60
+        assert "x" * 60 in stub.calls[0]["user_message"]
     finally:
         app.dependency_overrides.pop(get_llm_wrapper, None)
 
@@ -70,7 +74,7 @@ def test_stream_endpoint_serialises_multiline_chunk_as_multiple_data_lines() -> 
             with client.stream(
                 "POST",
                 "/api/v1/estimate/stream",
-                json={"transcription": "x" * 60},
+                json=REQUEST,
             ) as response:
                 assert response.status_code == 200
                 body = b"".join(response.iter_bytes()).decode()
@@ -82,14 +86,14 @@ def test_stream_endpoint_serialises_multiline_chunk_as_multiple_data_lines() -> 
         app.dependency_overrides.pop(get_llm_wrapper, None)
 
 
-def test_stream_endpoint_rejects_short_transcription() -> None:
+def test_stream_endpoint_rejects_short_description() -> None:
     stub = _StubWrapper(chunks=["irrelevant"])
     app.dependency_overrides[get_llm_wrapper] = lambda: stub
     try:
         with TestClient(app) as client:
             response = client.post(
                 "/api/v1/estimate/stream",
-                json={"transcription": "too short"},
+                json={**REQUEST, "description": "too short"},
             )
         assert response.status_code == 422
     finally:

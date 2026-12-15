@@ -1,111 +1,81 @@
-"""Streamlit chat UI for the estimator.
-
-Streamlit acts as an HTTP client of the FastAPI service: it POSTs to
-``/api/v1/estimate/stream`` and renders the SSE chunks live with
-``st.write_stream``. The endpoint URL is read from ``ESTIMATOR_API_BASE_URL``
-(loaded from the same ``.env`` as the API), so the same UI works against a
-local uvicorn or against docker-compose.
-"""
-
-from __future__ import annotations
+"""Streamlit form client for the typed estimation API."""
 
 import os
-from collections.abc import Iterator
 
 import httpx
 import streamlit as st
 from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from app.schemas.estimation import DetailLevel, EstimationRequest, OutputFormat, ProjectType
 
 load_dotenv()
-
 API_BASE_URL = os.getenv("ESTIMATOR_API_BASE_URL", "http://localhost:8000")
-STREAM_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate/stream"
+ESTIMATE_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate"
+
+PROJECT_LABELS = {
+    ProjectType.MOBILE_APP: "Aplicación móvil",
+    ProjectType.WEB_SAAS: "SaaS web",
+    ProjectType.INTERNAL_TOOL: "Herramienta interna",
+    ProjectType.DATA_PIPELINE: "Pipeline de datos",
+}
+DETAIL_LABELS = {
+    DetailLevel.SUMMARY: "Resumen",
+    DetailLevel.MEDIUM: "Intermedio",
+    DetailLevel.DETAILED: "Detallado",
+}
+FORMAT_LABELS = {
+    OutputFormat.PHASES_TABLE: "Tabla por fases",
+    OutputFormat.LINE_ITEMS: "Tareas individuales",
+    OutputFormat.NARRATIVE: "Narrativa",
+}
 
 st.set_page_config(page_title="Software Estimator", page_icon="📊")
 st.title("Software Estimator")
-st.caption(
-    "Paste a meeting transcription. The answer streams token by token from the "
-    "FastAPI service over Server-Sent Events."
-)
+st.caption("Describe el proyecto y elige cómo quieres recibir la estimación.")
 
+with st.form("estimation_form"):
+    description = st.text_area(
+        "Descripción del proyecto",
+        placeholder="Incluye alcance, funcionalidades, integraciones y restricciones conocidas...",
+        height=180,
+        max_chars=2000,
+    )
+    project_type = st.selectbox("Tipo de proyecto", list(ProjectType), format_func=PROJECT_LABELS.get)
+    detail_level = st.selectbox("Nivel de detalle", list(DetailLevel), format_func=DETAIL_LABELS.get)
+    output_format = st.selectbox("Formato de salida", list(OutputFormat), format_func=FORMAT_LABELS.get)
+    submitted = st.form_submit_button("Generar estimación")
 
-def stream_estimation(transcription: str) -> Iterator[str]:
-    """POST to the SSE endpoint and yield text chunks as they arrive.
-
-    Per the SSE spec, a single message with internal newlines is serialised as
-    multiple ``data:`` lines, and the client must join them with ``\\n`` to
-    reconstruct the original payload. A blank line terminates the message.
-    """
-    payload = {"transcription": transcription}
-    with httpx.stream(
-        "POST",
-        STREAM_ENDPOINT,
-        json=payload,
-        timeout=httpx.Timeout(120.0, connect=10.0),
-        headers={"Accept": "text/event-stream"},
-    ) as response:
-        response.raise_for_status()
-        current_event = "token"
-        data_lines: list[str] = []
-        for raw_line in response.iter_lines():
-            if raw_line == "":
-                if data_lines:
-                    payload_text = "\n".join(data_lines)
-                    data_lines = []
-                    if current_event == "token":
-                        yield payload_text
-                    elif current_event == "error":
-                        yield f"\n\n[error] {payload_text}"
-                    elif current_event == "done":
-                        return
-                current_event = "token"
-                continue
-            if raw_line.startswith("event:"):
-                current_event = raw_line[6:].strip()
-            elif raw_line.startswith("data:"):
-                # The SSE spec defines exactly one space after `data:` as
-                # framing, not payload — preserve any further whitespace.
-                data_lines.append(
-                    raw_line[6:] if raw_line.startswith("data: ") else raw_line[5:]
-                )
-
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
-
-if prompt := st.chat_input("Paste your meeting transcription here..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    with st.chat_message("assistant"):
-        placeholder = st.empty()
-        full_response = ""
+if submitted:
+    try:
+        request = EstimationRequest(
+            description=description,
+            project_type=project_type,
+            detail_level=detail_level,
+            output_format=output_format,
+        )
+    except ValidationError:
+        st.error("La descripción debe tener entre 20 y 2000 caracteres.")
+    else:
         try:
-            for chunk in stream_estimation(prompt):
-                full_response += chunk
-                placeholder.markdown(full_response + "▍")
-            placeholder.markdown(full_response)
+            with st.spinner("Generando estimación..."):
+                response = httpx.post(
+                    ESTIMATE_ENDPOINT,
+                    json=request.model_dump(mode="json"),
+                    timeout=httpx.Timeout(120.0, connect=10.0),
+                )
+                response.raise_for_status()
+                result = response.json()
         except httpx.HTTPError as exc:
-            full_response = f"Could not reach the estimator at `{STREAM_ENDPOINT}`: {exc}"
-            placeholder.error(full_response)
-        response = full_response
+            st.error(f"No se pudo obtener la estimación: {exc}")
+        else:
+            st.session_state.estimation = result
 
-    st.session_state.messages.append({"role": "assistant", "content": response})
-
+if result := st.session_state.get("estimation"):
+    st.subheader("Estimación")
+    st.markdown(result["text"])
+    st.caption(f"Versión del prompt: {result['prompt_version']}")
 
 with st.sidebar:
-    st.header("Service")
-    st.code(STREAM_ENDPOINT, language="text")
-    primary = os.getenv("PRIMARY_MODEL", "gpt-4o-mini")
-    fallback = os.getenv("FALLBACK_MODEL", "claude-haiku-4-5-20251001")
-    st.markdown(f"**Primary model:** `{primary}`")
-    st.markdown(f"**Fallback model:** `{fallback}`")
-    st.markdown(f"**Cache TTL:** `{os.getenv('CACHE_TTL', '86400')}s`")
-    if st.button("Clear chat history"):
-        st.session_state.messages = []
-        st.rerun()
+    st.header("Servicio")
+    st.code(ESTIMATE_ENDPOINT, language="text")
